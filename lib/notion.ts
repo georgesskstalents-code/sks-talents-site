@@ -679,21 +679,49 @@ export async function getNotionSiteContentBySlug(
 
   try {
     const databaseId = process.env.NOTION_SITE_DATABASE_ID!;
-    const page = await findPageBySlug(databaseId, slug, NOTION_READ_TIMEOUT_MS);
+
+    // Filtre directement Status et Content Type cote API : si la DB contient
+    // un doublon non publie (ou d'un autre type) partageant le meme Slug,
+    // `findPageBySlug` seul (page_size 1, sans filtre de statut) peut
+    // remonter ce doublon plutot que l'entree publiee listee par
+    // `getNotionSiteContentList`, ce qui fait 404/rediriger une fiche que le
+    // sitemap annonce pourtant comme existante.
+    const filters: Array<Record<string, unknown>> = [
+      {
+        property: "Slug",
+        rich_text: { equals: slug }
+      },
+      {
+        property: "Status",
+        status: { equals: "Published" }
+      }
+    ];
+
+    if (expectedContentType) {
+      filters.push({
+        property: "Content Type",
+        select: { equals: expectedContentType }
+      });
+    }
+
+    const payload = await notionRequest<{ results: NotionPage[] }>(
+      `/databases/${databaseId}/query`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          filter: { and: filters },
+          page_size: 5
+        })
+      },
+      NOTION_READ_TIMEOUT_MS
+    );
+
+    const page = payload.results.find((entry) => extractSlug(entry) === slug) ?? null;
     if (!page) {
       return null;
     }
 
-    const entry = mapPageToSiteContentEntry(page);
-    if (entry.status !== "Published") {
-      return null;
-    }
-
-    if (expectedContentType && entry.contentType !== expectedContentType) {
-      return null;
-    }
-
-    return entry;
+    return mapPageToSiteContentEntry(page);
   } catch (error) {
     console.error(`Notion read fallback by slug for "${slug}".`, error);
     return null;
