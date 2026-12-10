@@ -16,6 +16,15 @@ import {
   lifeSciencesHub
 } from "@/data/sectors";
 
+// Les fiches Notion annoncees ici dependent de leur statut "Published" au
+// moment de la requete (notionJobRoleRoutes). Sans ce garde-fou, Next.js peut
+// figer le sitemap comme une route statique au build : une fiche depubliee
+// ou supprimee dans Notion continue alors d'etre annoncee indefiniment,
+// provoquant des 404 (ou des 308 via le filet de secours de slug) detectes
+// par la sentinelle. Meme garde-fou que job-roles/[slug]/page.tsx et les
+// sitemaps freres sitemap-images.xml / sitemap-videos.xml.
+export const dynamic = "force-dynamic";
+
 const baseUrl = "https://www.skstalents.fr";
 
 /**
