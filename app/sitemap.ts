@@ -16,6 +16,17 @@ import {
   lifeSciencesHub
 } from "@/data/sectors";
 
+// Sans ceci, Next.js genere ce sitemap une seule fois au build et le sert
+// statiquement ensuite (route metadata, aucun export dynamic/revalidate).
+// Les routes jobRoles.ts bougent peu, mais notionJobRoleRoutes() interroge
+// Notion (fetch cache: "no-store") : une fiche depubliee ou fusionnee dans
+// Notion apres le build restait annoncee ici indefiniment, alors que
+// /job-roles/[slug] (force-dynamic) refletait deja la realite (404, ou 308
+// via l'alias de secours). Meme convention que sitemap-images.xml et
+// sitemap-videos.xml.
+export const dynamic = "force-dynamic";
+export const revalidate = 3600;
+
 const baseUrl = "https://www.skstalents.fr";
 
 /**
