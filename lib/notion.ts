@@ -11,7 +11,13 @@ import {
 } from "@/lib/contentGovernance";
 
 const NOTION_VERSION = process.env.NOTION_VERSION ?? "2022-06-28";
-const NOTION_READ_TIMEOUT_MS = Number(process.env.NOTION_READ_TIMEOUT_MS ?? "2500");
+// 2500ms etait trop court pour les fiches metier Notion les plus completes
+// (Main Content > 5000 caracteres, nombreux liens) : la requete depassait
+// systematiquement le delai en production, getNotionSiteContentBySlug
+// retombait sur null et la fiche pourtant publiee rendait un 404 vivant,
+// alors meme qu'elle apparaissait dans le sitemap (liste generee avec succes
+// au build, incident sentinelle du 2026-11-20).
+const NOTION_READ_TIMEOUT_MS = Number(process.env.NOTION_READ_TIMEOUT_MS ?? "8000");
 
 type NotionRichText = {
   type: "text";
