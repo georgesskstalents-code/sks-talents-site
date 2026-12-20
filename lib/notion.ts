@@ -308,7 +308,40 @@ async function findPageBySlug(databaseId: string, slug: string, timeoutMs = 1000
     timeoutMs
   );
 
-  return payload.results.find((entry) => extractSlug(entry) === slug) ?? null;
+  const direct = payload.results.find((entry) => extractSlug(entry) === slug);
+  if (direct) return direct;
+
+  // Filet de securite : certaines fiches (constate sur des job_role publiees,
+  // cf. anomalies sentinelle) ne remontent pas via le filtre serveur
+  // "Slug equals" alors qu'elles existent bien et sont bien Published (la
+  // liste filtree par Status/Content Type les retrouve sans probleme). On
+  // reparcourt alors la base page par page et on matche le slug cote client.
+  let cursor: string | undefined;
+  for (let i = 0; i < 10; i++) {
+    const scanPayload = await notionRequest<{
+      results: NotionPage[];
+      has_more: boolean;
+      next_cursor: string | null;
+    }>(
+      `/databases/${databaseId}/query`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          page_size: 100,
+          ...(cursor ? { start_cursor: cursor } : {})
+        })
+      },
+      timeoutMs
+    );
+
+    const match = scanPayload.results.find((entry) => extractSlug(entry) === slug);
+    if (match) return match;
+
+    if (!scanPayload.has_more || !scanPayload.next_cursor) break;
+    cursor = scanPayload.next_cursor;
+  }
+
+  return null;
 }
 
 async function upsertDatabasePage(
