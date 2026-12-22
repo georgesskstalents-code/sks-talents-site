@@ -11,7 +11,7 @@ import {
 } from "@/lib/contentGovernance";
 
 const NOTION_VERSION = process.env.NOTION_VERSION ?? "2022-06-28";
-const NOTION_READ_TIMEOUT_MS = Number(process.env.NOTION_READ_TIMEOUT_MS ?? "2500");
+const NOTION_READ_TIMEOUT_MS = Number(process.env.NOTION_READ_TIMEOUT_MS ?? "8000");
 
 type NotionRichText = {
   type: "text";
