@@ -290,7 +290,22 @@ function extractHeroImageAlt(page: NotionPage) {
   );
 }
 
-async function findPageBySlug(databaseId: string, slug: string, timeoutMs = 10000) {
+/**
+ * Cherche une page par Slug dans la base partagee (articles, fiches metiers,
+ * ecoles, references cohabitent toutes dans NOTION_SITE_DATABASE_ID). Un slug
+ * peut avoir plusieurs pages homonymes (brouillon jamais nettoye, doublon
+ * cree pendant une edition) : avec `page_size: 1`, Notion renvoyait un
+ * resultat arbitraire, parfois le brouillon plutot que la fiche publiee
+ * listee dans le sitemap, ce qui faisait 404 une page pourtant en ligne.
+ * `preferPublished` recupere plusieurs candidats et retient celui dont le
+ * statut est "Published" quand il y en a un.
+ */
+async function findPageBySlug(
+  databaseId: string,
+  slug: string,
+  timeoutMs = 10000,
+  preferPublished = false
+) {
   const payload = await notionRequest<{ results: NotionPage[] }>(
     `/databases/${databaseId}/query`,
     {
@@ -302,13 +317,18 @@ async function findPageBySlug(databaseId: string, slug: string, timeoutMs = 1000
             equals: slug
           }
         },
-        page_size: 1
+        page_size: preferPublished ? 20 : 1
       })
     },
     timeoutMs
   );
 
-  return payload.results.find((entry) => extractSlug(entry) === slug) ?? null;
+  const matches = payload.results.filter((entry) => extractSlug(entry) === slug);
+  if (!preferPublished) {
+    return matches[0] ?? null;
+  }
+
+  return matches.find((entry) => extractStatus(entry) === "Published") ?? matches[0] ?? null;
 }
 
 async function upsertDatabasePage(
@@ -679,7 +699,7 @@ export async function getNotionSiteContentBySlug(
 
   try {
     const databaseId = process.env.NOTION_SITE_DATABASE_ID!;
-    const page = await findPageBySlug(databaseId, slug, NOTION_READ_TIMEOUT_MS);
+    const page = await findPageBySlug(databaseId, slug, NOTION_READ_TIMEOUT_MS, true);
     if (!page) {
       return null;
     }
