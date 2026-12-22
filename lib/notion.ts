@@ -11,7 +11,9 @@ import {
 } from "@/lib/contentGovernance";
 
 const NOTION_VERSION = process.env.NOTION_VERSION ?? "2022-06-28";
-const NOTION_READ_TIMEOUT_MS = Number(process.env.NOTION_READ_TIMEOUT_MS ?? "2500");
+// 2500ms sautait trop souvent sous une rafale de crawl (sitemap + sentinelle
+// + visiteurs) et faisait passer une fiche publiee pour injoignable.
+const NOTION_READ_TIMEOUT_MS = Number(process.env.NOTION_READ_TIMEOUT_MS ?? "8000");
 
 type NotionRichText = {
   type: "text";
@@ -153,7 +155,7 @@ function getHeaders() {
   };
 }
 
-async function notionRequest<T>(
+async function notionRequestOnce<T>(
   path: string,
   init?: RequestInit,
   timeoutMs = 10000,
@@ -191,6 +193,45 @@ async function notionRequest<T>(
   }
 
   return (await response.json()) as T;
+}
+
+function isRetryableNotionError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error.name === "AbortError" || error.message.includes("timeout")) return true;
+  // Erreur reseau (fetch rejette avant d'obtenir une reponse) : TypeError en runtime Node/Edge.
+  if (error.name === "TypeError") return true;
+  const status = error.message.match(/Notion API error (\d+)/)?.[1];
+  return status ? Number(status) === 429 || Number(status) >= 500 : false;
+}
+
+/**
+ * Un essai isole peut echouer sans que la page Notion n'ait disparu (timeout
+ * sous une rafale de crawl, 429, 5xx passager) : on retente les lectures
+ * idempotentes avant d'abandonner et de faire passer une fiche publiee pour
+ * introuvable.
+ */
+async function notionRequest<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs = 10000,
+  fetchOptions?: NotionFetchOptions,
+  retries = 0
+): Promise<T> {
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await notionRequestOnce<T>(path, init, timeoutMs, fetchOptions);
+    } catch (error) {
+      lastError = error;
+      if (attempt === retries || !isRetryableNotionError(error)) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
+    }
+  }
+
+  throw lastError;
 }
 
 async function getDatabaseSchema(databaseId: string) {
@@ -305,7 +346,9 @@ async function findPageBySlug(databaseId: string, slug: string, timeoutMs = 1000
         page_size: 1
       })
     },
-    timeoutMs
+    timeoutMs,
+    undefined,
+    2
   );
 
   return payload.results.find((entry) => extractSlug(entry) === slug) ?? null;
@@ -679,21 +722,51 @@ export async function getNotionSiteContentBySlug(
 
   try {
     const databaseId = process.env.NOTION_SITE_DATABASE_ID!;
-    const page = await findPageBySlug(databaseId, slug, NOTION_READ_TIMEOUT_MS);
+
+    // Filtre Status (et Content Type) directement cote API : la base
+    // partagee peut contenir un doublon non publie du meme Slug (brouillon
+    // jamais nettoye), et `page_size: 1` sans filtre renvoyait parfois ce
+    // doublon plutot que la fiche publiee listee par getNotionSiteContentList,
+    // ce qui faisait 404 (ou rediriger vers une fiche voisine) une page
+    // pourtant annoncee comme existante dans le sitemap.
+    const filters: Array<Record<string, unknown>> = [
+      {
+        property: "Slug",
+        rich_text: { equals: slug }
+      },
+      {
+        property: "Status",
+        status: { equals: "Published" }
+      }
+    ];
+
+    if (expectedContentType) {
+      filters.push({
+        property: "Content Type",
+        select: { equals: expectedContentType }
+      });
+    }
+
+    const payload = await notionRequest<{ results: NotionPage[] }>(
+      `/databases/${databaseId}/query`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          filter: { and: filters },
+          page_size: 5
+        })
+      },
+      NOTION_READ_TIMEOUT_MS,
+      undefined,
+      2
+    );
+
+    const page = payload.results.find((entry) => extractSlug(entry) === slug) ?? null;
     if (!page) {
       return null;
     }
 
-    const entry = mapPageToSiteContentEntry(page);
-    if (entry.status !== "Published") {
-      return null;
-    }
-
-    if (expectedContentType && entry.contentType !== expectedContentType) {
-      return null;
-    }
-
-    return entry;
+    return mapPageToSiteContentEntry(page);
   } catch (error) {
     console.error(`Notion read fallback by slug for "${slug}".`, error);
     return null;
@@ -747,7 +820,8 @@ export async function getNotionSiteContentList(
         })
       },
       fetchOptions?.timeoutMs ?? NOTION_READ_TIMEOUT_MS,
-      fetchOptions
+      fetchOptions,
+      2
     );
 
     return payload.results
