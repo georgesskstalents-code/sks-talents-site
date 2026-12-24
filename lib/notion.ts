@@ -311,6 +311,48 @@ async function findPageBySlug(databaseId: string, slug: string, timeoutMs = 1000
   return payload.results.find((entry) => extractSlug(entry) === slug) ?? null;
 }
 
+/**
+ * Variante de `findPageBySlug` pour la lecture publique d'une fiche.
+ *
+ * `findPageBySlug` ne filtre que sur le slug, avec `page_size: 1` : si deux
+ * pages Notion partagent le meme slug (reliquat d'une ancienne synchronisation,
+ * brouillon jamais nettoye), l'API peut renvoyer la mauvaise page en premier,
+ * meme quand une page Published correspondante existe bien. `getNotionSiteContentList`
+ * (qui alimente le sitemap) filtre lui Status = Published des la requete Notion
+ * et ne voit donc que les bonnes pages : d'ou une URL annoncee par le sitemap
+ * mais qui 404 a l'affichage. Ici on applique les memes criteres (slug, Status
+ * Published, Content Type) directement dans la requete pour rester coherent
+ * avec la liste.
+ */
+async function findPublishedPageBySlug(
+  databaseId: string,
+  slug: string,
+  expectedContentType?: string,
+  timeoutMs = 10000
+) {
+  const filters: Array<Record<string, unknown>> = [
+    { property: "Slug", rich_text: { equals: slug } },
+    { property: "Status", status: { equals: "Published" } }
+  ];
+  if (expectedContentType) {
+    filters.push({ property: "Content Type", select: { equals: expectedContentType } });
+  }
+
+  const payload = await notionRequest<{ results: NotionPage[] }>(
+    `/databases/${databaseId}/query`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        filter: { and: filters },
+        page_size: 1
+      })
+    },
+    timeoutMs
+  );
+
+  return payload.results.find((entry) => extractSlug(entry) === slug) ?? null;
+}
+
 async function upsertDatabasePage(
   databaseId: string,
   slug: string,
@@ -679,7 +721,12 @@ export async function getNotionSiteContentBySlug(
 
   try {
     const databaseId = process.env.NOTION_SITE_DATABASE_ID!;
-    const page = await findPageBySlug(databaseId, slug, NOTION_READ_TIMEOUT_MS);
+    const page = await findPublishedPageBySlug(
+      databaseId,
+      slug,
+      expectedContentType,
+      NOTION_READ_TIMEOUT_MS
+    );
     if (!page) {
       return null;
     }
