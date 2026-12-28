@@ -11,7 +11,11 @@ import {
 } from "@/lib/contentGovernance";
 
 const NOTION_VERSION = process.env.NOTION_VERSION ?? "2022-06-28";
-const NOTION_READ_TIMEOUT_MS = Number(process.env.NOTION_READ_TIMEOUT_MS ?? "2500");
+// 8000ms : valeur documentee dans .env.example. Les fiches metiers longues
+// (Main Content > 1500 caracteres, nombreux liens/puces) peuvent depasser
+// l'ancien defaut de 2500ms cote API Notion et faisaient 404 en prod alors
+// que la fiche existe bel et bien et est Published (cf. issue sentinelle).
+const NOTION_READ_TIMEOUT_MS = Number(process.env.NOTION_READ_TIMEOUT_MS ?? "8000");
 
 type NotionRichText = {
   type: "text";
@@ -677,27 +681,37 @@ export async function getNotionSiteContentBySlug(
     return null;
   }
 
-  try {
-    const databaseId = process.env.NOTION_SITE_DATABASE_ID!;
-    const page = await findPageBySlug(databaseId, slug, NOTION_READ_TIMEOUT_MS);
-    if (!page) {
-      return null;
-    }
+  const databaseId = process.env.NOTION_SITE_DATABASE_ID!;
 
-    const entry = mapPageToSiteContentEntry(page);
-    if (entry.status !== "Published") {
-      return null;
-    }
+  // Une fiche volumineuse peut occasionnellement depasser le timeout sur un
+  // premier essai : un seul retry evite de rendre une page introuvable (404)
+  // alors qu'elle existe et est Published dans Notion.
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      const page = await findPageBySlug(databaseId, slug, NOTION_READ_TIMEOUT_MS);
+      if (!page) {
+        return null;
+      }
 
-    if (expectedContentType && entry.contentType !== expectedContentType) {
-      return null;
-    }
+      const entry = mapPageToSiteContentEntry(page);
+      if (entry.status !== "Published") {
+        return null;
+      }
 
-    return entry;
-  } catch (error) {
-    console.error(`Notion read fallback by slug for "${slug}".`, error);
-    return null;
+      if (expectedContentType && entry.contentType !== expectedContentType) {
+        return null;
+      }
+
+      return entry;
+    } catch (error) {
+      console.error(`Notion read fallback by slug for "${slug}" (attempt ${attempt}).`, error);
+      if (attempt === 2) {
+        return null;
+      }
+    }
   }
+
+  return null;
 }
 
 export async function getNotionSiteContentList(
