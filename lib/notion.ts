@@ -11,7 +11,11 @@ import {
 } from "@/lib/contentGovernance";
 
 const NOTION_VERSION = process.env.NOTION_VERSION ?? "2022-06-28";
-const NOTION_READ_TIMEOUT_MS = Number(process.env.NOTION_READ_TIMEOUT_MS ?? "2500");
+// 8000ms : aligne avec .env.example et 03-OPS/notion.md. Les fiches job_role
+// Notion-only les plus longues (~7000 caracteres de Main Content) depassaient
+// systematiquement l'ancien defaut de 2500ms, ce qui les rendait indisponibles
+// en 404 cote visiteur alors qu'elles sont bien publiees.
+const NOTION_READ_TIMEOUT_MS = Number(process.env.NOTION_READ_TIMEOUT_MS ?? "8000");
 
 type NotionRichText = {
   type: "text";
@@ -77,6 +81,12 @@ type NotionFetchOptions = {
     revalidate?: number;
     tags?: string[];
   };
+  /**
+   * Nombre de tentatives supplementaires sur une erreur transitoire (timeout,
+   * 429, 5xx, echec reseau). 0 par defaut : les ecritures (upsert) ne doivent
+   * pas etre rejouees automatiquement.
+   */
+  retries?: number;
 };
 
 export type NotionSiteContentEntry = {
@@ -153,44 +163,78 @@ function getHeaders() {
   };
 }
 
+function isRetryableNotionStatus(status: number): boolean {
+  return status === 429 || status >= 500;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Les fiches job_role creees uniquement dans Notion n'ont qu'une seule
+ * source : cet appel. Un timeout, un 429 ou un 5xx isole les transformait en
+ * 404 permanent cote visiteur alors que le contenu est bien publie. On rejoue
+ * donc les erreurs transitoires avant d'abandonner (retries: 0 par defaut,
+ * donc aucun changement de comportement pour les ecritures).
+ */
 async function notionRequest<T>(
   path: string,
   init?: RequestInit,
   timeoutMs = 10000,
   fetchOptions?: NotionFetchOptions
 ): Promise<T> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  const maxAttempts = (fetchOptions?.retries ?? 0) + 1;
+  let lastError: unknown;
 
-  let response: Response;
-
-  try {
-    response = await fetch(`https://api.notion.com/v1${path}`, {
-      ...init,
-      headers: {
-        ...getHeaders(),
-        ...(init?.headers ?? {})
-      },
-      cache: fetchOptions?.cache ?? "no-store",
-      next: fetchOptions?.next,
-      signal: controller.signal
-    });
-  } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") {
-      throw new Error(`Notion request timeout after ${timeoutMs}ms`);
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (attempt > 1) {
+      await sleep(250 * (attempt - 1));
     }
 
-    throw error;
-  } finally {
-    clearTimeout(timeoutId);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const response = await fetch(`https://api.notion.com/v1${path}`, {
+        ...init,
+        headers: {
+          ...getHeaders(),
+          ...(init?.headers ?? {})
+        },
+        cache: fetchOptions?.cache ?? "no-store",
+        next: fetchOptions?.next,
+        signal: controller.signal
+      });
+
+      if (!response.ok) {
+        const body = await response.text();
+        const error = new Error(`Notion API error ${response.status}: ${body}`);
+        if (attempt < maxAttempts && isRetryableNotionStatus(response.status)) {
+          lastError = error;
+          continue;
+        }
+        throw error;
+      }
+
+      return (await response.json()) as T;
+    } catch (error) {
+      const timedOut = error instanceof Error && error.name === "AbortError";
+      const networkFailure = error instanceof TypeError;
+      const wrapped = timedOut ? new Error(`Notion request timeout after ${timeoutMs}ms`) : error;
+
+      if (attempt < maxAttempts && (timedOut || networkFailure)) {
+        lastError = wrapped;
+        continue;
+      }
+
+      throw wrapped;
+    } finally {
+      clearTimeout(timeoutId);
+    }
   }
 
-  if (!response.ok) {
-    const body = await response.text();
-    throw new Error(`Notion API error ${response.status}: ${body}`);
-  }
-
-  return (await response.json()) as T;
+  throw lastError;
 }
 
 async function getDatabaseSchema(databaseId: string) {
@@ -305,7 +349,8 @@ async function findPageBySlug(databaseId: string, slug: string, timeoutMs = 1000
         page_size: 1
       })
     },
-    timeoutMs
+    timeoutMs,
+    { retries: 2 }
   );
 
   return payload.results.find((entry) => extractSlug(entry) === slug) ?? null;
@@ -747,7 +792,7 @@ export async function getNotionSiteContentList(
         })
       },
       fetchOptions?.timeoutMs ?? NOTION_READ_TIMEOUT_MS,
-      fetchOptions
+      { ...fetchOptions, retries: fetchOptions?.retries ?? 2 }
     );
 
     return payload.results
