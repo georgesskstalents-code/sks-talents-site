@@ -16,6 +16,12 @@ import {
   lifeSciencesHub
 } from "@/data/sectors";
 
+// Sans ce flag, une route sitemap peut rester figee sur le build qui l'a
+// produite : les fiches Notion depubliees ou renommees depuis restent
+// annoncees et finissent en 404/308 (meme convention que sitemap-images.xml).
+export const dynamic = "force-dynamic";
+export const revalidate = 3600;
+
 const baseUrl = "https://www.skstalents.fr";
 
 /**
