@@ -153,11 +153,15 @@ function getHeaders() {
   };
 }
 
-async function notionRequest<T>(
+function delay(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function notionRequestOnce<T>(
   path: string,
-  init?: RequestInit,
-  timeoutMs = 10000,
-  fetchOptions?: NotionFetchOptions
+  init: RequestInit | undefined,
+  timeoutMs: number,
+  fetchOptions: NotionFetchOptions | undefined
 ): Promise<T> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
@@ -187,10 +191,45 @@ async function notionRequest<T>(
 
   if (!response.ok) {
     const body = await response.text();
-    throw new Error(`Notion API error ${response.status}: ${body}`);
+    const error = new Error(`Notion API error ${response.status}: ${body}`);
+    (error as Error & { status?: number }).status = response.status;
+    throw error;
   }
 
   return (await response.json()) as T;
+}
+
+/**
+ * Les lectures a une page (fiches metier Notion sans donnees locales de repli)
+ * n'ont aucun filet de securite si l'appel Notion echoue : on retente les
+ * erreurs transitoires (rate limit, 5xx, timeout) avant d'abandonner, pour
+ * eviter qu'une fiche publiee ne rende un 404 a la moindre latence Notion.
+ */
+async function notionRequest<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs = 10000,
+  fetchOptions?: NotionFetchOptions
+): Promise<T> {
+  const maxAttempts = 3;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await notionRequestOnce<T>(path, init, timeoutMs, fetchOptions);
+    } catch (error) {
+      const status = (error as Error & { status?: number })?.status;
+      const isTimeout = error instanceof Error && error.message.startsWith("Notion request timeout");
+      const isRetryable = isTimeout || status === 429 || (typeof status === "number" && status >= 500);
+
+      if (!isRetryable || attempt === maxAttempts) {
+        throw error;
+      }
+
+      await delay(attempt * 300);
+    }
+  }
+
+  throw new Error("Notion request failed after retries");
 }
 
 async function getDatabaseSchema(databaseId: string) {
